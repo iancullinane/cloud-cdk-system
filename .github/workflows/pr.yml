@@ -1,0 +1,111 @@
+# Pull request checks: lint, build (no credentials), diff against the account
+# with the read-only PR role, then post the diff as one PR comment from a job
+# that holds no AWS credentials. PRs can never deploy: the PR role can only
+# assume the CDK lookup role.
+name: pr
+
+on:
+  pull_request:
+    branches: [trunk]
+
+permissions: {}
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      CFN_LINT_VERSION: 1.63.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum --check --strict
+          tar -xzf actionlint.tgz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -color
+      - name: cfn-lint
+        run: pipx run --spec "cfn-lint==${CFN_LINT_VERSION}" cfn-lint bootstrap/github-oidc.yaml
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  diff:
+    needs: build
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cdk-out
+          path: cdk.out
+      - id: cfg
+        run: |
+          {
+            echo "account=$(jq -r .account config/deployment.json)"
+            echo "region=$(jq -r .region config/deployment.json)"
+            echo "app=$(jq -r .appName config/deployment.json)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ steps.cfg.outputs.account }}:role/${{ steps.cfg.outputs.app }}-github-pr
+          role-session-name: gh-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          aws-region: ${{ steps.cfg.outputs.region }}
+          allowed-account-ids: ${{ steps.cfg.outputs.account }}
+      # --method=template compares against the deployed templates using only
+      # the lookup role; a change set would need the deploy role.
+      - run: npx cdk diff --app cdk.out '**' --method=template --no-color > diff.txt 2>&1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diff-txt
+          path: diff.txt
+          retention-days: 3
+          if-no-files-found: error
+
+  comment:
+    needs: diff
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: diff-txt
+      - run: bash scripts/post-diff-comment.sh diff.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

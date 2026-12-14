@@ -1,0 +1,34 @@
+# Reusable build: install, type-check, test and synthesize with no AWS
+# credentials, then hand cdk.out to the caller as the `cdk-out` artifact.
+# App code and npm install scripts run only here, never in a job that can
+# assume an AWS role. Required status check name: `build / build`.
+name: build
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run synth
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cdk-out
+          path: cdk.out
+          retention-days: 3
+          if-no-files-found: error

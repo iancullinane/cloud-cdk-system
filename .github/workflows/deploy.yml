@@ -1,0 +1,76 @@
+# Deploy on every push to trunk. The build job (no credentials) produces
+# cdk.out; the deploy job deploys exactly that artifact with the trunk-only
+# deploy role. CloudFormation's own rollback is the only automatic recovery;
+# see docs/runbook.md for everything else.
+name: deploy
+
+on:
+  push:
+    branches: [trunk]
+
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    # One deploy at a time per repository. GitHub keeps only the newest waiting
+    # job and never cancels one that is running.
+    concurrency:
+      group: cdk-deploy-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Skip everything below if trunk has moved on since this commit. This also
+      # stops a re-run of an old deploy from putting an older commit back.
+      - id: stale
+        run: bash scripts/check-stale-run.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+      - if: steps.stale.outputs.stale == 'false'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - if: steps.stale.outputs.stale == 'false'
+        run: npm ci --ignore-scripts
+      - if: steps.stale.outputs.stale == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cdk-out
+          path: cdk.out
+      - id: cfg
+        if: steps.stale.outputs.stale == 'false'
+        run: |
+          {
+            echo "account=$(jq -r .account config/deployment.json)"
+            echo "region=$(jq -r .region config/deployment.json)"
+            echo "app=$(jq -r .appName config/deployment.json)"
+          } >> "$GITHUB_OUTPUT"
+      - id: sha
+        if: steps.stale.outputs.stale == 'false'
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - if: steps.stale.outputs.stale == 'false'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ steps.cfg.outputs.account }}:role/${{ steps.cfg.outputs.app }}-github-deploy
+          role-session-name: gh-${{ github.run_id }}-${{ steps.sha.outputs.short }}
+          aws-region: ${{ steps.cfg.outputs.region }}
+          allowed-account-ids: ${{ steps.cfg.outputs.account }}
+      - if: steps.stale.outputs.stale == 'false'
+        run: npx cdk diff --app cdk.out '**'
+      # '**' selects every stack inside the stage; stacks deploy one at a time
+      # in dependency order (shared before service).
+      - if: steps.stale.outputs.stale == 'false'
+        run: npx cdk deploy --app cdk.out '**' --require-approval never --progress events

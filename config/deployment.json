@@ -1,0 +1,8 @@
+{
+  "appName": "cdkapp",
+  "stageName": "personal",
+  "account": "000000000000",
+  "region": "us-east-1",
+  "githubOwner": "OWNER",
+  "githubRepo": "REPO"
+}
